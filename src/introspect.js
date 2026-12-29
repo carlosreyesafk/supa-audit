@@ -58,6 +58,16 @@ const FUNCTIONS_SQL = `
   ORDER BY p.proname
 `;
 
+const COLUMNS_SQL = `
+  SELECT table_schema AS "schema",
+         table_name AS "table",
+         column_name AS column,
+         data_type AS "dataType"
+  FROM information_schema.columns
+  WHERE table_schema = $1
+  ORDER BY table_name, ordinal_position
+`;
+
 /**
  * Conecta a la base (connection string de Supabase: Settings → Database)
  * y devuelve el snapshot que consumen los checks.
@@ -77,11 +87,12 @@ export async function introspect({ connectionString, schema = "public" }) {
   });
   await client.connect();
   try {
-    const [tables, policies, grants, functions] = await Promise.all([
+    const [tables, policies, grants, functions, columns] = await Promise.all([
       client.query(TABLES_SQL, [schema]),
       client.query(POLICIES_SQL, [schema]),
       client.query(GRANTS_SQL, [schema]),
       client.query(FUNCTIONS_SQL, [schema]),
+      client.query(COLUMNS_SQL, [schema]),
     ]);
     return {
       schema,
@@ -91,6 +102,7 @@ export async function introspect({ connectionString, schema = "public" }) {
       policies: policies.rows,
       grants: grants.rows,
       functions: functions.rows,
+      columns: columns.rows,
     };
   } finally {
     await client.end();

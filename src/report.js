@@ -28,7 +28,7 @@ function badge(sev) {
   return `${s.color}[${s.label}]${C.reset}`;
 }
 
-export function renderText(snapshot, findings) {
+export function renderText(snapshot, findings, fuzz = null) {
   const lines = [];
   const actionable = findings.filter((f) => f.severity !== "info");
   const nTables = (snapshot.tables ?? []).length;
@@ -77,15 +77,38 @@ export function renderText(snapshot, findings) {
     lines.push(
       `${C.dim}${positives.length} política(s) con patrón correcto (auth.uid()).${C.reset}`
     );
+
+  if (fuzz) {
+    const VERDICT_STYLE = {
+      LEAK: `${C.brightRed}LEAK   ${C.reset}`,
+      BLOCKED: `${C.green}BLOCKED${C.reset}`,
+      UNKNOWN: `${C.yellow}UNKNOWN${C.reset}`,
+    };
+    lines.push("");
+    lines.push(
+      `${C.bold}Fuzz cross-tenant (simulación estática):${C.reset} ${fuzz.summary.attempts} intentos — ${fuzz.summary.leaks} fuga(s), ${fuzz.summary.blocked} bloqueado(s), ${fuzz.summary.unknown} sin decidir.`
+    );
+    lines.push(
+      `${C.dim}El atacante es otro tenant: intenta leer/escribir filas de una víctima. UNKNOWN = confirmar en vivo o con pgTAP.${C.reset}`
+    );
+    for (const a of fuzz.attempts.filter((x) => x.verdict !== "BLOCKED")) {
+      lines.push(
+        `  ${VERDICT_STYLE[a.verdict]} ${a.table} ${a.op} — ${a.reason}` +
+          (a.grantGate.startsWith("no-grant") ? ` ${C.dim}[${a.grantGate}]${C.reset}` : "")
+      );
+    }
+    if (!fuzz.attempts.some((x) => x.verdict !== "BLOCKED"))
+      lines.push(`  ${C.green}Sin fugas ni casos sin decidir: todo intento simulado quedó bloqueado.${C.reset}`);
+  }
   lines.push("");
   return lines.join("\n");
 }
 
-export function renderJson(snapshot, findings) {
+export function renderJson(snapshot, findings, fuzz = null) {
   return JSON.stringify(
     {
       tool: "supa-audit",
-      version: "0.2.0",
+      version: "0.14.0",
       generatedAt: new Date().toISOString(),
       schema: snapshot.schema ?? "public",
       source: snapshot.source ?? "?",
@@ -102,6 +125,7 @@ export function renderJson(snapshot, findings) {
         ),
       },
       findings,
+      ...(fuzz ? { fuzz: { summary: fuzz.summary, attempts: fuzz.attempts } } : {}),
     },
     null,
     2

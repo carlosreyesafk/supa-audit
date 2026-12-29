@@ -1,4 +1,4 @@
-// supa-audit — catálogo de 20 checks de seguridad RLS.
+// supa-audit — catálogo de 27 checks de seguridad RLS.
 // Funciones puras sobre el snapshot de introspect(): fáciles de testear,
 // sin efectos secundarios. Cada check devuelve findings con severidad,
 // explicación y remedio accionable.
@@ -80,6 +80,47 @@ const CHECKS = [
   },
 
   // ── HIGH ──────────────────────────────────────────────────────────────
+  {
+    id: "RLS-025",
+    severity: "critical",
+    title: "Política permisiva sin USING: Postgres la evalúa como verdadera",
+    run(snap) {
+      return snap.policies
+        .filter(
+          (p) =>
+            norm(p.permissive) === "permissive" &&
+            ["SELECT", "UPDATE", "DELETE", "ALL"].includes(p.cmd) &&
+            !norm(p.qual)
+        )
+        .map((p) => ({
+          table: p.table,
+          detail: `La política "${p.name}" (${p.cmd}) no define USING: en Postgres un USING omitido se evalúa como verdadero, así que cualquier rol nombrado (${(p.roles ?? []).join(", ") || "?"}) pasa sin filtrar por usuario. Es el mismo hueco que USING (true), pero invisible en una revisión rápida: el fuzz ya lo trataba como fuga y el catálogo lo dejaba pasar en silencio.`,
+          fix: `Agrega un USING acotado al caller, ej: USING (auth.uid() = user_id), o documenta que la tabla es deliberadamente abierta.`,
+        }));
+    },
+  },
+  {
+    id: "RLS-026",
+    severity: "critical",
+    title: "Política permisiva con USING (true) en escritura",
+    run(snap) {
+      return snap.policies
+        .filter(
+          (p) =>
+            norm(p.permissive) === "permissive" &&
+            ["UPDATE", "DELETE", "ALL"].includes(p.cmd) &&
+            isTrueExpr(p.qual)
+        )
+        .map((p) => ({
+          table: p.table,
+          detail:
+            p.cmd === "DELETE"
+              ? `La política "${p.name}" (DELETE) permite borrar cualquier fila: DELETE no tiene WITH CHECK que la frene, así que un USING (true) es borrado total para cualquier rol nombrado (${(p.roles ?? []).join(", ") || "?"}).`
+              : `La política "${p.name}" (${p.cmd}) permite modificar cualquier fila: el USING (true) deja pasar la fila vieja y el WITH CHECK solo acota la versión nueva, así que un atacante puede reescribir campos de filas ajenas mientras no toque la columna dueño. RLS-002/003 solo miraban SELECT y ALL: este hueco en UPDATE/DELETE pasaba en silencio.`,
+          fix: `Acota el USING al caller, ej: USING (auth.uid() = user_id), y en UPDATE acota también el WITH CHECK a la misma condición.`,
+        }));
+    },
+  },
   {
     id: "RLS-004",
     severity: "high",
@@ -201,6 +242,52 @@ const CHECKS = [
     },
   },
 
+  {
+    id: "RLS-027",
+    severity: "high",
+    title: "WITH CHECK que no referencia al caller en escritura",
+    run(snap) {
+      return snap.policies
+        .filter(
+          (p) =>
+            norm(p.permissive) === "permissive" &&
+            ["INSERT", "UPDATE", "ALL"].includes(p.cmd) &&
+            norm(p.withCheck) &&
+            !isTrueExpr(p.withCheck) &&
+            !mentionsCaller(p.withCheck)
+        )
+        .map((p) => ({
+          table: p.table,
+          detail:
+            p.cmd === "INSERT"
+              ? `La política "${p.name}" (INSERT) valida la fila nueva con "${p.withCheck}" sin mencionar al caller: cualquier usuario puede crear filas a nombre de otro dueño o de otro tenant mientras cumpla esa condición genérica. RLS-009 solo miraba el USING, y en INSERT el USING ni siquiera aplica: el WITH CHECK era la única barrera y no ata al usuario.`
+              : `La política "${p.name}" (${p.cmd}) valida la fila nueva con "${p.withCheck}" sin mencionar al caller: aunque el USING acote la fila vieja, un usuario puede reescribir la columna dueño/tenant y la fila "escapa" de su scope tras el UPDATE. Sin WITH CHECK el caso lo cubren RLS-007/008 y con WITH CHECK (true) lo cubre RLS-004; este es el intermedio que pasaba en silencio.`,
+          fix: `Acota el WITH CHECK al caller, ej: WITH CHECK (auth.uid() = user_id), con la misma condición de ownership del USING.`,
+        }));
+    },
+  },
+  {
+    id: "RLS-021",
+    severity: "high",
+    title: "Solo políticas restrictivas: nadie pasa",
+    run(snap) {
+      return snap.tables
+        .filter((t) => {
+          const ps = policiesFor(snap, t.name);
+          return (
+            t.rlsEnabled &&
+            ps.length > 0 &&
+            ps.every((p) => norm(p.permissive) === "restrictive")
+          );
+        })
+        .map((t) => ({
+          table: t.name,
+          detail: `"${t.name}" solo tiene políticas RESTRICTIVE: en Postgres las restrictivas se combinan con AND sobre el resultado de las permisivas, y sin ninguna permisiva el resultado es denegar siempre. Ni siquiera los dueños leen sus filas.`,
+          fix: `Agrega al menos una política PERMISSIVE acotada por comando; las restrictivas solo recortan sobre ella, no abren acceso por sí solas.`,
+        }));
+    },
+  },
+
   // ── MEDIUM ────────────────────────────────────────────────────────────
   {
     id: "RLS-010",
@@ -298,6 +385,47 @@ const CHECKS = [
           });
       }
       return out;
+    },
+  },
+  {
+    id: "RLS-023",
+    severity: "medium",
+    title: "Sin política de SELECT",
+    run(snap) {
+      return snap.tables
+        .filter((t) => {
+          const cmds = new Set(policiesFor(snap, t.name).map((p) => p.cmd));
+          return (
+            t.rlsEnabled &&
+            cmds.size > 0 &&
+            !cmds.has("SELECT") &&
+            !cmds.has("ALL")
+          );
+        })
+        .map((t) => ({
+          table: t.name,
+          detail: `"${t.name}" tiene políticas pero ninguna de SELECT: con RLS activo nadie puede leer la tabla (ni siquiera sus dueños). Es el espejo de RLS-011 para lectura.`,
+          fix: `Agrega una política de SELECT acotada al dueño/tenant, o documenta que la tabla es solo de escritura.`,
+        }));
+    },
+  },
+  {
+    id: "RLS-024",
+    severity: "medium",
+    title: "Políticas sin grants: nadie llega a la tabla",
+    run(snap) {
+      return snap.tables
+        .filter(
+          (t) =>
+            t.rlsEnabled &&
+            policiesFor(snap, t.name).length > 0 &&
+            !snap.grants.some((g) => g.table === t.name)
+        )
+        .map((t) => ({
+          table: t.name,
+          detail: `"${t.name}" tiene políticas pero ningún GRANT a anon/authenticated/public/service_role: PostgREST y la API nunca llegan a evaluar esas políticas porque ningún rol de app tiene permiso sobre la tabla.`,
+          fix: `Otorga el GRANT mínimo al rol que usa tu app (ej: GRANT SELECT ON ${t.name} TO authenticated;) o elimina las políticas si la tabla es interna.`,
+        }));
     },
   },
   {
@@ -400,6 +528,21 @@ const CHECKS = [
     },
   },
 
+  {
+    id: "RLS-022",
+    severity: "low",
+    title: "Política para service_role: nunca aplica",
+    run(snap) {
+      return snap.policies
+        .filter((p) => (p.roles ?? []).map(norm).includes("service_role"))
+        .map((p) => ({
+          table: p.table,
+          detail: `La política "${p.name}" nombra a service_role, pero ese rol bypasea RLS por diseño: la política nunca se evalúa para él. Si la intención era restringir la clave de servicio, no lo está haciendo.`,
+          fix: `Quita service_role de la política (código muerto que confunde) y controla su acceso con GRANTs y con la clave en el backend, no con RLS.`,
+        }));
+    },
+  },
+
   // ── INFO (refuerzo positivo) ───────────────────────────────────────────
   {
     id: "RLS-020",
@@ -419,8 +562,9 @@ const CHECKS = [
   },
 ];
 
-/** Corre los 20 checks sobre un snapshot. Devuelve findings ordenados por severidad. */
-export function runChecks(snapshot) {
+/** Corre los checks dados (default: el catálogo completo) sobre un snapshot.
+ *  Devuelve findings ordenados por severidad. */
+export function runChecks(snapshot, checks = CHECKS) {
   const snap = {
     tables: snapshot.tables ?? [],
     policies: snapshot.policies ?? [],
@@ -428,7 +572,7 @@ export function runChecks(snapshot) {
     functions: snapshot.functions ?? [],
   };
   const findings = [];
-  for (const check of CHECKS) {
+  for (const check of checks) {
     let rows;
     try {
       rows = check.run(snap) ?? [];

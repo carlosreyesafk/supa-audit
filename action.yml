@@ -1,0 +1,128 @@
+name: "supa-audit"
+description: "Audita las políticas Row Level Security de tu Supabase y falla el build si hay hallazgos graves"
+author: "carlosreyesafk"
+branding:
+  icon: "shield"
+  color: "red"
+
+inputs:
+  database-url:
+    description: "Connection string Postgres (Supabase → Settings → Database). Pásalo como secreto: ${{ secrets.DATABASE_URL }}. Nunca va en el log: viaja por variable de entorno."
+    required: false
+    default: ""
+  fixture:
+    description: "Snapshot JSON en vez de conexión en vivo (CI/demos sin credenciales). Incompatible con database-url: si se dan los dos, gana fixture."
+    required: false
+    default: ""
+  schema:
+    description: "Schema a auditar"
+    required: false
+    default: "public"
+  fail-on:
+    description: "Falla el build si hay hallazgos de esta severidad o peores (critical|high|medium|low)"
+    required: false
+    default: "high"
+  fuzz:
+    description: "Incluye el fuzz cross-tenant simulado en el reporte ('true'|'false')"
+    required: false
+    default: "true"
+  pgtap:
+    description: "Si se indica un nombre de archivo, escribe ahí los tests pgTAP generados (queda en el workspace; súbelo con actions/upload-artifact si lo quieres conservar)"
+    required: false
+    default: ""
+  baseline:
+    description: "Reporte JSON previo (v0.7.0): el gate solo falla por hallazgos NUEVOS; la deuda vieja queda visible sin bloquear cada PR. Ruta en el repo (relativa al workspace) o absoluta. Sin este input, el gate falla por cualquier hallazgo."
+    required: false
+    default: ""
+  config:
+    description: "Archivo .supa-audit.json (v0.9.0): exclude/only/severity por check. Ruta en el repo (relativa al workspace) o absoluta. Una configuración inválida falla el run con exit 2, nunca un pase silencioso."
+    required: false
+    default: ""
+  fix-out:
+    description: "Si se indica un nombre de archivo (v0.11.0), escribe ahí el SQL de remediación generado (queda en el workspace; súbelo con actions/upload-artifact si lo quieres conservar). Es propuesta para revisar: nunca modifica la base por sí solo."
+    required: false
+    default: ""
+
+outputs:
+  report:
+    description: "Ruta del reporte JSON generado en el workspace"
+    value: ${{ steps.run.outputs.report }}
+  summary:
+    description: "Ruta del resumen Markdown generado en el workspace"
+    value: ${{ steps.run.outputs.summary }}
+  fix:
+    description: "Ruta del SQL de remediación generado en el workspace (vacía si no se pasó fix-out)"
+    value: ${{ steps.run.outputs.fix }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: 20
+
+    - name: Run supa-audit
+      id: run
+      shell: bash
+      env:
+        SUPA_AUDIT_DATABASE_URL: ${{ inputs.database-url }}
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_ACTION_PATH"
+        # node_modules no vive en el repo: instalación limpia desde el lockfile.
+        npm ci --omit=dev --ignore-scripts
+        ARGS=(--schema "${{ inputs.schema }}" --fail-on "${{ inputs.fail-on }}" --format json)
+        if [ -n "${{ inputs.fixture }}" ]; then
+          ARGS+=(--fixture "${{ inputs.fixture }}")
+        fi
+        if [ "${{ inputs.fuzz }}" = "true" ]; then
+          ARGS+=(--fuzz)
+        fi
+        if [ -n "${{ inputs.pgtap }}" ]; then
+          ARGS+=(--pgtap "$GITHUB_WORKSPACE/${{ inputs.pgtap }}")
+        fi
+        if [ -n "${{ inputs.baseline }}" ]; then
+          # Relativa al workspace (el baseline vive commiteado en el repo),
+          # absoluta tal cual: el CLI corre con cwd en la Action, no en el repo.
+          if [[ "${{ inputs.baseline }}" = /* ]]; then
+            ARGS+=(--baseline "${{ inputs.baseline }}")
+          else
+            ARGS+=(--baseline "$GITHUB_WORKSPACE/${{ inputs.baseline }}")
+          fi
+        fi
+        if [ -n "${{ inputs.config }}" ]; then
+          # Misma resolución que baseline: relativa al workspace, absoluta tal cual.
+          if [[ "${{ inputs.config }}" = /* ]]; then
+            ARGS+=(--config "${{ inputs.config }}")
+          else
+            ARGS+=(--config "$GITHUB_WORKSPACE/${{ inputs.config }}")
+          fi
+        fi
+        if [ -n "${{ inputs.fix-out }}" ]; then
+          # Misma resolución que baseline/config: el fix vive en el repo.
+          if [[ "${{ inputs.fix-out }}" = /* ]]; then
+            ARGS+=(--fix-out "${{ inputs.fix-out }}")
+          else
+            ARGS+=(--fix-out "$GITHUB_WORKSPACE/${{ inputs.fix-out }}")
+          fi
+        fi
+        ARGS+=(--summary "$GITHUB_WORKSPACE/supa-audit-summary.md")
+        # El JSON va a archivo (no a stdout) para que el reporte sea artefacto.
+        # Sin set -e aquí: el exit code del gate se captura, el resumen se
+        # publica aunque falle, y el step falla con el código del gate.
+        set +e
+        node src/cli.js "${ARGS[@]}" > "$GITHUB_WORKSPACE/supa-audit-report.json"
+        EXIT_CODE=$?
+        set -e
+        cat "$GITHUB_WORKSPACE/supa-audit-summary.md" >> "$GITHUB_STEP_SUMMARY"
+        echo "report=$GITHUB_WORKSPACE/supa-audit-report.json" >> "$GITHUB_OUTPUT"
+        echo "summary=$GITHUB_WORKSPACE/supa-audit-summary.md" >> "$GITHUB_OUTPUT"
+        if [ -n "${{ inputs.fix-out }}" ]; then
+          if [[ "${{ inputs.fix-out }}" = /* ]]; then
+            echo "fix=${{ inputs.fix-out }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "fix=$GITHUB_WORKSPACE/${{ inputs.fix-out }}" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+        exit $EXIT_CODE
